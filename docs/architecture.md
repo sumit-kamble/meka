@@ -1,4 +1,3 @@
-> Phase 1
 > Architecture: Conceptual design
 
 ## Initial Design

@@ -1,4 +1,4 @@
-> Phase 1 Go HTTP/1.1 server built from first principles.
+> Go HTTP/1.1 server built from first principles.
 
 ## HTTP Fundamental
 

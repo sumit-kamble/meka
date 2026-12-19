@@ -1,0 +1,16 @@
+# Build outputs and test artifacts
+/meka
+/meka.exe
+/server
+/server.exe
+/cmd/server/server
+/cmd/server/server.exe
+*.test
+*.out
+coverage.*
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,47 +1,64 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"errors"
-	"io"
 	"log"
 	"net"
-	"strings"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/sumit-kamble/meka/internal/parser"
 	"github.com/sumit-kamble/meka/internal/protocol"
 	"github.com/sumit-kamble/meka/internal/router"
+	"github.com/sumit-kamble/meka/internal/server"
 )
 
 const (
-	listenAddress = ":8080"
-	readTimeout   = 10 * time.Second
-	writeTimeout  = 10 * time.Second
+	listenAddress   = ":8080"
+	shutdownTimeout = 10 * time.Second
 )
-
-var limits = parser.DefaultLimits()
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
-	rt := newRouter()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := server.New(server.DefaultConfig(), newRouter())
 
 	listener, err := net.Listen("tcp", listenAddress)
 	if err != nil {
 		log.Fatalf("listen on %s: %v", listenAddress, err)
 	}
-	defer listener.Close()
 
 	log.Printf("listening on http://localhost%s", listenAddress)
 
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			log.Fatalf("accept connection: %v", err)
-		}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.Serve(listener)
+	}()
 
-		go handleConn(conn, rt)
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, server.ErrServerClosed) {
+			log.Fatalf("serve: %v", err)
+		}
+	case <-ctx.Done():
+		stop()
+		log.Printf("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+			_ = srv.Close()
+		}
+		cancel()
+		if err := <-serveErr; err != nil && !errors.Is(err, server.ErrServerClosed) {
+			log.Printf("serve: %v", err)
+		}
+		log.Printf("shutdown complete")
 	}
 }
 
@@ -80,71 +97,4 @@ func handleEcho(req *parser.Request) *protocol.Response {
 
 func handleDeleteHello(*parser.Request) *protocol.Response {
 	return protocol.NewResponse(protocol.StatusNoContent, nil)
-}
-
-func handleConn(conn net.Conn, rt *router.Router) {
-	defer conn.Close()
-
-	remote := conn.RemoteAddr().String()
-	log.Printf("%s connected", remote)
-
-	reader := bufio.NewReaderSize(conn, 4<<10)
-
-	for {
-		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
-			log.Printf("%s set read deadline: %v", remote, err)
-			return
-		}
-
-		req, err := parser.ReadRequest(reader, limits)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				log.Printf("%s disconnected", remote)
-				return
-			}
-
-			var parseErr *parser.Error
-			if errors.As(err, &parseErr) {
-				log.Printf("%s request rejected: %v", remote, err)
-				writeError(conn, remote, parseErr.Status)
-			} else {
-				log.Printf("%s read request: %v", remote, err)
-			}
-			return
-		}
-
-		response := rt.Serve(req)
-		keepAlive := req.KeepAlive()
-		if strings.EqualFold(response.Headers.Get("Connection"), "close") {
-			keepAlive = false
-		}
-
-		if err := writeResponse(conn, remote, response, keepAlive, req.Method == "HEAD"); err != nil {
-			return
-		}
-		if !keepAlive {
-			return
-		}
-	}
-}
-
-func writeError(conn net.Conn, remote string, status int) {
-	response := protocol.Text(status, protocol.StatusText(status)+"\n")
-	_ = writeResponse(conn, remote, response, false, false)
-}
-
-func writeResponse(conn net.Conn, remote string, response *protocol.Response, keepAlive, suppressBody bool) error {
-	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		log.Printf("%s set write deadline: %v", remote, err)
-		return err
-	}
-
-	options := protocol.WriteOptions{KeepAlive: keepAlive, SuppressBody: suppressBody}
-	if err := protocol.WriteResponse(conn, response, options); err != nil {
-		log.Printf("%s write response: %v", remote, err)
-		return err
-	}
-
-	log.Printf("%s responded %d %s (%d body bytes)", remote, response.StatusCode, protocol.StatusText(response.StatusCode), len(response.Body))
-	return nil
 }

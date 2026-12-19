@@ -2,12 +2,16 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sumit-kamble/meka/internal/server"
 )
 
 type testResponse struct {
@@ -19,22 +23,39 @@ type testResponse struct {
 func startTestServer(t *testing.T) (net.Conn, *bufio.Reader) {
 	t.Helper()
 
-	server, client := net.Pipe()
-	done := make(chan struct{})
+	srv := server.New(server.DefaultConfig(), newRouter())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
 	go func() {
-		defer close(done)
-		handleConn(server, newRouter())
+		serveDone <- srv.Serve(ln)
 	}()
 
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("dial test server: %v", err)
+	}
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatalf("SetDeadline() error = %v", err)
 	}
 	t.Cleanup(func() {
 		client.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown() error = %v", err)
+		}
 		select {
-		case <-done:
+		case err := <-serveDone:
+			if err != nil && !errors.Is(err, server.ErrServerClosed) {
+				t.Errorf("Serve() error = %v", err)
+			}
 		case <-time.After(time.Second):
-			t.Errorf("connection handler did not exit")
+			t.Errorf("Serve did not return after Shutdown")
 		}
 	})
 
